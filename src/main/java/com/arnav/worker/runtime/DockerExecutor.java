@@ -1,6 +1,5 @@
 package com.arnav.worker.runtime;
 
-
 import com.arnav.model.ExecutionRequest;
 import com.arnav.model.ExecutionResult;
 import com.arnav.model.STATUS;
@@ -10,7 +9,6 @@ import com.github.dockerjava.api.command.CreateContainerResponse;
 import com.github.dockerjava.api.command.WaitContainerResultCallback;
 import com.github.dockerjava.api.model.*;
 import com.github.dockerjava.core.DefaultDockerClientConfig;
-import com.github.dockerjava.core.DockerClientConfig;
 import com.github.dockerjava.core.DockerClientImpl;
 import com.github.dockerjava.httpclient5.ApacheDockerHttpClient;
 
@@ -23,12 +21,13 @@ import java.util.Comparator;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-class DockerExecuter implements AutoCloseable{
+public class DockerExecutor implements AutoCloseable {
 
     private static final String IMAGE = "python:3.11-slim";
+    private static final int MAX_OUTPUT_CHARS = 64 * 1024; // 64 KB cap per stream
     private final DockerClient dockerClient;
 
-    public DockerExecuter() {
+    public DockerExecutor() {
         var config = DefaultDockerClientConfig.createDefaultConfigBuilder().build();
         var httpClient = new ApacheDockerHttpClient.Builder()
                 .dockerHost(config.getDockerHost())
@@ -48,6 +47,8 @@ class DockerExecuter implements AutoCloseable{
         String runId = UUID.randomUUID().toString();
         String containerName = "sandbox-" + runId;
 
+        ResultCallback.Adapter<Frame> logCallback = null;
+        WaitContainerResultCallback waitCallback = null;
 
         try {
             tempDir = Path.of(System.getProperty("java.io.tmpdir"), containerName);
@@ -62,10 +63,12 @@ class DockerExecuter implements AutoCloseable{
                     AccessMode.ro
             );
 
+            long memoryBytes = executionRequest.memoryLimitMb() * 1024L * 1024L;
+
             HostConfig hostConfig = HostConfig.newHostConfig()
                     .withBinds(readOnlyBind)
-                    .withMemory(executionRequest.memoryLimitMb() * 1024 * 1024)
-                    .withMemorySwap(executionRequest.memoryLimitMb() * 1024 * 1024)
+                    .withMemory(memoryBytes)
+                    .withMemorySwap(memoryBytes)
                     .withNanoCPUs((long) (executionRequest.cpuCores() * 1_000_000_000L))
                     .withPidsLimit(64L)
                     .withNetworkMode("none")
@@ -80,17 +83,17 @@ class DockerExecuter implements AutoCloseable{
             containerId = container.getId();
             dockerClient.startContainerCmd(containerId).exec();
 
-            StringBuilder stdout = new StringBuilder();
-            StringBuilder stderr = new StringBuilder();
+            StringBuffer stdout = new StringBuffer();
+            StringBuffer stderr = new StringBuffer();
 
-            ResultCallback.Adapter<Frame> logCallback = new ResultCallback.Adapter<>() {
+            logCallback = new ResultCallback.Adapter<>() {
                 @Override
                 public void onNext(Frame frame) {
                     String payload = new String(frame.getPayload(), StandardCharsets.UTF_8);
                     if (frame.getStreamType() == StreamType.STDOUT) {
-                        stdout.append(payload);
+                        appendBounded(stdout, payload);
                     } else if (frame.getStreamType() == StreamType.STDERR) {
-                        stderr.append(payload);
+                        appendBounded(stderr, payload);
                     }
                 }
             };
@@ -101,50 +104,54 @@ class DockerExecuter implements AutoCloseable{
                     .withFollowStream(true)
                     .exec(logCallback);
 
-            WaitContainerResultCallback waitCallback = new WaitContainerResultCallback();
+            waitCallback = new WaitContainerResultCallback();
             dockerClient.waitContainerCmd(containerId).exec(waitCallback);
 
-            Integer exitCode = 0;
+            Integer exitCode;
             boolean timedOut = false;
             STATUS status;
-            try {
-                exitCode = waitCallback.awaitStatusCode(executionRequest.timeoutSeconds(), TimeUnit.SECONDS);
 
-                if (exitCode == 0) {
-                    status = STATUS.SUCCESS;
-                }
+            boolean exited = waitCallback.awaitCompletion(executionRequest.timeoutSeconds(), TimeUnit.SECONDS);
 
-                else if (exitCode == 137 || isOomKilled(containerName)) {
-                    status = STATUS.OOM_KILLED;
-                }
-                else {
-                    status = STATUS.ERROR;
-                }
-            } catch (Exception e) {
+            if (!exited) {
                 timedOut = true;
                 status = STATUS.TIMED_OUT;
+                exitCode = 137;
                 try {
                     dockerClient.killContainerCmd(containerId).exec();
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) {
+                    // Container may have already exited right between timeout and kill
+                }
+            } else {
+                exitCode = waitCallback.awaitStatusCode();
+                if (exitCode == 0) {
+                    status = STATUS.SUCCESS;
+                } else if (exitCode == 137 || isOomKilled(containerId)) {
+                    status = STATUS.OOM_KILLED;
+                } else {
+                    status = STATUS.ERROR;
+                }
             }
 
             logCallback.awaitCompletion(1, TimeUnit.SECONDS);
 
             long duration = System.currentTimeMillis() - startTime;
             return new ExecutionResult(
-                    exitCode != null ? exitCode: -1,
+                    exitCode != null ? exitCode : -1,
                     stdout.toString(),
                     stderr.toString(),
                     timedOut,
                     duration,
                     status
             );
-        } catch (IOException e){
-            throw new RuntimeException(e);
-        } catch (InterruptedException e){
+        } catch (IOException e) {
+            throw new RuntimeException("Failed to prepare sandbox workspace", e);
+        } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new RuntimeException(e);
+            throw new RuntimeException("Sandbox execution interrupted", e);
         } finally {
+            closeQuietly(logCallback);
+            closeQuietly(waitCallback);
             if (containerId != null) {
                 try {
                     dockerClient.removeContainerCmd(containerId).withForce(true).exec();
@@ -152,6 +159,25 @@ class DockerExecuter implements AutoCloseable{
             }
             deleteTempDir(tempDir);
         }
+    }
+
+    private void appendBounded(StringBuffer buffer, String chunk) {
+        int remaining = MAX_OUTPUT_CHARS - buffer.length();
+        if (remaining <= 0) {
+            return;
+        }
+        if (chunk.length() <= remaining) {
+            buffer.append(chunk);
+        } else {
+            buffer.append(chunk, 0, remaining).append("\n...[truncated]");
+        }
+    }
+
+    private void closeQuietly(ResultCallback<?> callback) {
+        if (callback == null) return;
+        try {
+            callback.close();
+        } catch (IOException ignored) {}
     }
 
     private void deleteTempDir(Path tempDir) {
@@ -166,9 +192,9 @@ class DockerExecuter implements AutoCloseable{
         } catch (IOException ignored) {}
     }
 
-    private boolean isOomKilled(String containerName) {
+    private boolean isOomKilled(String containerId) {
         try {
-            var state = dockerClient.inspectContainerCmd(containerName).exec().getState();
+            var state = dockerClient.inspectContainerCmd(containerId).exec().getState();
             return Boolean.TRUE.equals(state.getOOMKilled());
         } catch (Exception e) {
             return false;
