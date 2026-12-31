@@ -29,6 +29,12 @@
             <version>3.7.1</version>
         </dependency>
 
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <version>42.7.15</version>
+        </dependency>
+
         <!-- Optional: SLF4J Simple logger so docker-java logs don't throw "No SLF4J providers" warnings -->
         <dependency>
             <groupId>org.slf4j</groupId>
