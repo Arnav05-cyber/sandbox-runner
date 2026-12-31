@@ -1,10 +1,10 @@
 package com.arnav.model;
 
 public record ExecutionResult(
-        int stdout,
-        String sterr,
-        String exitCode,
-        boolean status,
+        int exitCode,
+        String stdout,
+        String stderr,
+        boolean timedOut,
         long durationMs,
         STATUS status
 )  {}

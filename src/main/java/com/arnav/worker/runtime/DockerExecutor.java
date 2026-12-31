@@ -125,11 +125,11 @@ public class DockerExecutor implements AutoCloseable {
             } else {
                 exitCode = waitCallback.awaitStatusCode();
                 if (exitCode == 0) {
-                    status = STATUS.SUCCESS;
+                    status = STATUS.COMPLETED;
                 } else if (exitCode == 137 || isOomKilled(containerId)) {
                     status = STATUS.OOM_KILLED;
                 } else {
-                    status = STATUS.ERROR;
+                    status = STATUS.FAILED;
                 }
             }
 
