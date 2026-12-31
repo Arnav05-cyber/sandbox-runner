@@ -1,7 +1,7 @@
 CREATE TYPE status AS ENUM ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'TIMED_OUT', 'OOM_KILLED');
 
 CREATE TABLE IF NOT EXISTS jobs (
-    id UUID PRIMARY KEY gen_random_uuid(),
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     code TEXT NOT NULL,
     memory_limit_mb BIGINT NOT NULL,
     cpu_cores DOUBLE PRECISION NOT NULL,
